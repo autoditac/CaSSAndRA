@@ -1,46 +1,82 @@
-name: Build & Push CaSSAndRA Docker Image
+name: Build CaSSAndRA Docker Images
+
+# Release streams:
+#   alpha          - feature/* branches -> :alpha, :feature-<name>, :sha-<sha>
+#   beta           - main branch        -> :beta, :sha-<sha>
+#   release        - v* tags            -> :<version>, :latest, :sha-<sha>
+#   upstream-alpha - upstream-alpha-* tags -> :upstream-alpha, :upstream-alpha-<tag>, :sha-<sha>
+#   upstream-release - upstream-v* tags -> :upstream-release, :upstream-<version>, :sha-<sha>
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
+    tags: ['v*', 'upstream-alpha-*', 'upstream-v*']
   workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/cassandra
+  IMAGE: ${{ github.repository_owner }}/cassandra
 
 jobs:
-  build-and-push:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v3
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=
+      - name: Determine release stream and tags
+        id: release
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          TAG="${GITHUB_REF#refs/tags/}"
+          TAGS="$REGISTRY/$IMAGE:sha-$SHORT_SHA"
+          STREAM=""
+
+          if [[ "$GITHUB_REF" == refs/heads/feature/* ]]; then
+            FEATURE_NAME="${BRANCH#feature/}"
+            SANITIZED_FEATURE_NAME=$(printf '%s' "$FEATURE_NAME" | sed 's|/|-|g; s|[^A-Za-z0-9_.-]|-|g; s|^[.-]*||; s|[.-]*$||')
+            if [[ -z "$SANITIZED_FEATURE_NAME" ]]; then
+              echo "ERROR: Feature branch name '$BRANCH' does not produce a valid Docker tag suffix" >&2
+              exit 1
+            fi
+            STREAM="alpha"
+            TAGS="$TAGS,$REGISTRY/$IMAGE:alpha,$REGISTRY/$IMAGE:feature-$SANITIZED_FEATURE_NAME"
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            STREAM="beta"
+            TAGS="$TAGS,$REGISTRY/$IMAGE:beta"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${TAG#v}"
+            STREAM="release"
+            TAGS="$TAGS,$REGISTRY/$IMAGE:$VERSION,$REGISTRY/$IMAGE:latest"
+          elif [[ "$GITHUB_REF" == refs/tags/upstream-alpha-* ]]; then
+            ALPHA_SUFFIX="${TAG#upstream-alpha-}"
+            STREAM="upstream-alpha"
+            TAGS="$TAGS,$REGISTRY/$IMAGE:upstream-alpha,$REGISTRY/$IMAGE:upstream-alpha-$ALPHA_SUFFIX"
+          elif [[ "$GITHUB_REF" == refs/tags/upstream-v* ]]; then
+            VERSION="${TAG#upstream-v}"
+            STREAM="upstream-release"
+            TAGS="$TAGS,$REGISTRY/$IMAGE:upstream-release,$REGISTRY/$IMAGE:upstream-$VERSION"
+          else
+            echo "ERROR: Unrecognized ref: $GITHUB_REF" >&2
+            exit 1
+          fi
+
+          echo "stream=$STREAM"      >> "$GITHUB_OUTPUT"
+          echo "tags=$TAGS"          >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -49,7 +85,11 @@ jobs:
           file: Dockerfile
           platforms: linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.release.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build summary
+        run: |
+          echo "Stream : ${{ steps.release.outputs.stream }}"
+          echo "Tags   : ${{ steps.release.outputs.tags }}"
